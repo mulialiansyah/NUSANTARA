@@ -12,6 +12,11 @@ from .matching import ensure_commodity, run_matching, available_listing_quantity
 
 api = Blueprint("api", __name__, url_prefix="/api/v1")
 
+# A request with an implausibly low budget cannot be fulfilled and otherwise
+# produces misleading matching proposals.  Deployments with a different market
+# floor can override this without changing the API contract.
+MIN_REQUEST_BUDGET_PER_KG = Decimal(os.getenv("MIN_REQUEST_BUDGET_PER_KG", "1000"))
+
 
 def as_int(value, field):
     try: return int(value)
@@ -311,7 +316,14 @@ def create_request():
         is_new = False
         if not commodity:
             commodity, is_new = ensure_commodity(commodity_input, "PERMINTAAN")
-        row = BuyerRequest(buyer_id=current_user().id, commodity_id=commodity.id, quantity=as_decimal(data.get("quantity", data.get("jumlah")), "quantity"), grade=data.get("grade", "A"), max_budget=as_decimal(data.get("max_budget", data.get("anggaran")), "max_budget", Decimal("0")), delivery_location=str(data.get("delivery_location", data.get("lokasi", ""))).strip(), required_date=parse_date(data.get("required_date", data.get("jadwal")), "required_date"))
+        quantity = as_decimal(data.get("quantity", data.get("jumlah")), "quantity")
+        max_budget = as_decimal(data.get("max_budget", data.get("anggaran")), "max_budget", Decimal("0"))
+        if max_budget / quantity < MIN_REQUEST_BUDGET_PER_KG:
+            raise ValueError(
+                f"Anggaran minimal Rp{MIN_REQUEST_BUDGET_PER_KG:,.0f}/kg. "
+                "Sesuaikan jumlah atau anggaran permintaan."
+            )
+        row = BuyerRequest(buyer_id=current_user().id, commodity_id=commodity.id, quantity=quantity, grade=data.get("grade", "A"), max_budget=max_budget, delivery_location=str(data.get("delivery_location", data.get("lokasi", ""))).strip(), required_date=parse_date(data.get("required_date", data.get("jadwal")), "required_date"))
         if not row.delivery_location: return error("delivery_location wajib diisi.")
         db.session.add(row); db.session.flush(); audit(current_user().id, "CREATE", "BUYER_REQUEST", row.id)
         create_notification(current_user().id, "Permintaan dibuat", f"Permintaan #{row.id} berhasil dibuat.", "lime")
@@ -345,43 +357,49 @@ def buyer_offers():
 @api.post("/buyer/offers/<int:offer_id>/decision")
 @roles_required("PEMBELI")
 def decide_offer(offer_id):
-    data = body(); decision = str(data.get("decision", "")).upper()
-    if decision not in ("APPROVED", "REJECTED"): return error("decision harus APPROVED atau REJECTED.")
-    offer = db.session.get(Offer, offer_id)
-    if not offer: return error("Penawaran tidak ditemukan.", 404)
-    req = db.session.get(BuyerRequest, offer.buyer_request_id)
-    if not req or req.buyer_id != current_user().id: return error("Penawaran tidak ditemukan.", 404)
-    if offer.status != "PENDING" or req.status != "OPEN": return error("Penawaran sudah diproses atau permintaan tidak terbuka.", 409)
-    offer.status = decision
-    if decision == "APPROVED":
-        # Reserve the source listing or partner inventory in the same DB transaction.
-        if offer.harvest_listing_id:
-            listing = db.session.query(HarvestListing).filter_by(id=offer.harvest_listing_id).with_for_update().first()
-            if not listing or listing.status != "ACTIVE" or listing.quantity_remaining < offer.quantity:
-                return error("Stok sumber tidak lagi mencukupi; penawaran tidak dapat diterima.", 409)
-            listing.quantity_remaining -= offer.quantity
-            listing.committed = True
-            if listing.quantity_remaining == 0: listing.status = "SOLD_OUT"
+    try:
+        data = body(); decision = str(data.get("decision", "")).upper()
+        if decision not in ("APPROVED", "REJECTED"): return error("decision harus APPROVED atau REJECTED.")
+        # Validate before changing any persistent objects so a bad shipping cost
+        # is always a clean client error, never a partially-mutated transaction.
+        shipping_cost = as_decimal(data.get("shipping_cost", 0), "shipping_cost", Decimal("0")) if decision == "APPROVED" else Decimal("0")
+        offer = db.session.get(Offer, offer_id)
+        if not offer: return error("Penawaran tidak ditemukan.", 404)
+        req = db.session.get(BuyerRequest, offer.buyer_request_id)
+        if not req or req.buyer_id != current_user().id: return error("Penawaran tidak ditemukan.", 404)
+        if offer.status != "PENDING" or req.status != "OPEN": return error("Penawaran sudah diproses atau permintaan tidak terbuka.", 409)
+        offer.status = decision
+        if decision == "APPROVED":
+            # Reserve the source listing or partner inventory in the same DB transaction.
+            if offer.harvest_listing_id:
+                listing = db.session.query(HarvestListing).filter_by(id=offer.harvest_listing_id).with_for_update().first()
+                if not listing or listing.status != "ACTIVE" or listing.quantity_remaining < offer.quantity:
+                    return error("Stok sumber tidak lagi mencukupi; penawaran tidak dapat diterima.", 409)
+                listing.quantity_remaining -= offer.quantity
+                listing.committed = True
+                if listing.quantity_remaining == 0: listing.status = "SOLD_OUT"
+            else:
+                inv = db.session.query(Inventory).filter_by(partner_id=offer.partner_id, commodity_id=req.commodity_id).with_for_update().first()
+                if not inv or inv.available_quantity < offer.quantity:
+                    return error("Stok mitra tidak mencukupi; penawaran tidak dapat diterima.", 409)
+                inv.available_quantity -= offer.quantity
+            order = Order(buyer_request_id=req.id, offer_id=offer.id, buyer_id=req.buyer_id, partner_id=offer.partner_id, subtotal=offer.total_price, shipping_cost=shipping_cost)
+            db.session.add(order); db.session.flush()
+            db.session.add(OrderItem(order_id=order.id, commodity_id=req.commodity_id, quantity=offer.quantity, grade=offer.grade, unit_price=offer.price_per_kg))
+            req.status = "COMPLETED"
+            create_notification(offer.partner_id, "Penawaran diterima", f"Penawaran untuk permintaan #{req.id} diterima pembeli.", "lime")
         else:
-            inv = db.session.query(Inventory).filter_by(partner_id=offer.partner_id, commodity_id=req.commodity_id).with_for_update().first()
-            if not inv or inv.available_quantity < offer.quantity:
-                return error("Stok mitra tidak mencukupi; penawaran tidak dapat diterima.", 409)
-            inv.available_quantity -= offer.quantity
-        order = Order(buyer_request_id=req.id, offer_id=offer.id, buyer_id=req.buyer_id, partner_id=offer.partner_id, subtotal=offer.total_price, shipping_cost=as_decimal(data.get("shipping_cost", 0), "shipping_cost", Decimal("0")))
-        db.session.add(order); db.session.flush()
-        db.session.add(OrderItem(order_id=order.id, commodity_id=req.commodity_id, quantity=offer.quantity, grade=offer.grade, unit_price=offer.price_per_kg))
-        req.status = "COMPLETED"
-        create_notification(offer.partner_id, "Penawaran diterima", f"Penawaran untuk permintaan #{req.id} diterima pembeli.", "lime")
-    else:
-        reservation = db.session.query(StockReservation).filter_by(offer_id=offer.id, status="RESERVED").with_for_update().first()
-        if reservation:
-            inv = db.session.query(Inventory).filter_by(partner_id=reservation.partner_id, commodity_id=reservation.commodity_id).with_for_update().first()
-            if inv:
-                inv.reserved_quantity -= reservation.quantity; inv.available_quantity += reservation.quantity
-            reservation.status = "RELEASED"
-        create_notification(offer.partner_id, "Penawaran ditolak", f"Penawaran untuk permintaan #{req.id} ditolak pembeli; reservasi stok dilepas.", "red")
-    audit(current_user().id, decision, "OFFER", offer.id)
-    err = commit_or_error(); return err or jsonify({"offer": offer.to_dict(), "order": order.to_dict() if decision == "APPROVED" else None})
+            reservation = db.session.query(StockReservation).filter_by(offer_id=offer.id, status="RESERVED").with_for_update().first()
+            if reservation:
+                inv = db.session.query(Inventory).filter_by(partner_id=reservation.partner_id, commodity_id=reservation.commodity_id).with_for_update().first()
+                if inv:
+                    inv.reserved_quantity -= reservation.quantity; inv.available_quantity += reservation.quantity
+                reservation.status = "RELEASED"
+            create_notification(offer.partner_id, "Penawaran ditolak", f"Penawaran untuk permintaan #{req.id} ditolak pembeli; reservasi stok dilepas.", "red")
+        audit(current_user().id, decision, "OFFER", offer.id)
+        err = commit_or_error(); return err or jsonify({"offer": offer.to_dict(), "order": order.to_dict() if decision == "APPROVED" else None})
+    except ValueError as e:
+        return error(str(e))
 
 
 # ------------------------------ PARTNER ------------------------------------

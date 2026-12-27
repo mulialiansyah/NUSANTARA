@@ -97,6 +97,8 @@ export default function PembeliPermintaanPage() {
     }
     if (!anggaran || Number.isNaN(anggaranNum) || anggaranNum <= 0) {
       e.anggaran = "Anggaran maksimal harus diisi dengan angka yang benar.";
+    } else if (jumlahNum > 0 && anggaranNum / jumlahNum < 1000) {
+      e.anggaran = "Anggaran minimal Rp1.000 per kg. Sesuaikan jumlah atau anggaran.";
     }
     if (lokasi.trim().length < 4) {
       e.lokasi = "Tulis lokasi kirim selengkap mungkin (minimal 4 karakter).";
